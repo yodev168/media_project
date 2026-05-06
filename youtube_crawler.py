@@ -9,9 +9,10 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 import feedparser
@@ -27,6 +28,17 @@ USER_AGENT = "media-auto-youtube-crawler/1.0 (+https://localhost)"
 DEFAULT_RECENT_DAYS = 7
 EXCLUDE_TITLE_KEYWORDS = ["LIVE", "Live", "直播", "#shorts", "Stream", "Shorts"]
 DEFAULT_TRANSCRIPT_LANGUAGES = ["zh-TW", "zh-Hant", "zh-CN", "zh-Hans", "en", "ja"]
+YOUTUBE_READONLY_SCOPES = ["https://www.googleapis.com/auth/youtube.readonly"]
+DEFAULT_YOUTUBE_CLIENT_SECRETS_PATH = BASE_DIR / "data/youtube_client_secret.json"
+DEFAULT_YOUTUBE_TOKEN_PATH = BASE_DIR / "data/youtube_token.json"
+YOUTUBE_VIDEO_ID_RE = re.compile(r"^[0-9A-Za-z_-]{11}$")
+TRANSCRIPT_BLOCK_ERROR_HINTS = [
+    "IpBlocked",
+    "RequestBlocked",
+    "YouTube is blocking requests from your IP",
+    "your IP has been blocked",
+    "too many requests",
+]
 
 
 def get_conn():
@@ -240,6 +252,190 @@ def import_channels_from_csv(csv_path: str, on_event=None) -> dict:
     }
 
 
+def load_google_youtube_helpers():
+    try:
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+        from google.oauth2.credentials import Credentials
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        from googleapiclient.discovery import build
+
+        return GoogleAuthRequest, Credentials, InstalledAppFlow, build
+    except ImportError as exc:
+        raise RuntimeError(
+            "Google YouTube API dependencies are not installed. Run: pip install -r requirements.txt"
+        ) from exc
+
+
+def authenticated_youtube_service(
+    client_secrets_path: str | Path | None = None,
+    token_path: str | Path | None = None,
+    on_event=None,
+):
+    GoogleAuthRequest, Credentials, InstalledAppFlow, build = load_google_youtube_helpers()
+    client_secrets_path = Path(client_secrets_path or DEFAULT_YOUTUBE_CLIENT_SECRETS_PATH)
+    token_path = Path(token_path or DEFAULT_YOUTUBE_TOKEN_PATH)
+    credentials = None
+
+    if token_path.exists():
+        credentials = Credentials.from_authorized_user_file(str(token_path), YOUTUBE_READONLY_SCOPES)
+
+    if credentials and credentials.expired and credentials.refresh_token:
+        emit(on_event, "oauth_refresh", token_path=str(token_path))
+        credentials.refresh(GoogleAuthRequest())
+
+    if not credentials or not credentials.valid:
+        if not client_secrets_path.exists():
+            raise FileNotFoundError(
+                f"OAuth client secrets file not found: {client_secrets_path}"
+            )
+        emit(on_event, "oauth_start", client_secrets_path=str(client_secrets_path))
+        flow = InstalledAppFlow.from_client_secrets_file(
+            str(client_secrets_path),
+            YOUTUBE_READONLY_SCOPES,
+        )
+        credentials = flow.run_local_server(port=0, prompt="consent")
+        emit(on_event, "oauth_done", token_path=str(token_path))
+
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    token_path.write_text(credentials.to_json(), encoding="utf-8")
+    return build("youtube", "v3", credentials=credentials)
+
+
+def fetch_subscription_items(service, on_event=None) -> list[dict]:
+    items = []
+    page_token = None
+    while True:
+        response = service.subscriptions().list(
+            part="snippet",
+            mine=True,
+            maxResults=50,
+            pageToken=page_token,
+        ).execute()
+        items.extend(response.get("items", []))
+        emit(on_event, "subscriptions_page", fetched=len(items))
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            break
+    return items
+
+
+def chunked(values: list[str], size: int):
+    for index in range(0, len(values), size):
+        yield values[index:index + size]
+
+
+def fetch_channel_details(service, channel_ids: list[str]) -> dict[str, dict]:
+    details = {}
+    for channel_id_chunk in chunked(channel_ids, 50):
+        response = service.channels().list(
+            part="snippet",
+            id=",".join(channel_id_chunk),
+            maxResults=50,
+        ).execute()
+        for item in response.get("items", []):
+            details[item["id"]] = item
+    return details
+
+
+def channel_from_subscription(item: dict, details: dict, account_label: str = "") -> dict:
+    snippet = item.get("snippet", {})
+    resource = snippet.get("resourceId", {})
+    channel_id = resource.get("channelId")
+    if not channel_id:
+        raise ValueError(f"Subscription item has no channelId: {item}")
+
+    detail_snippet = details.get(channel_id, {}).get("snippet", {})
+    custom_url = clean_text(detail_snippet.get("customUrl", ""))
+    handle = custom_url if custom_url.startswith("@") else ""
+    tags = "youtube_subscription"
+    if account_label:
+        tags = f"{tags},{account_label}"
+
+    return {
+        "channel_id": channel_id,
+        "name": clean_text(detail_snippet.get("title") or snippet.get("title") or channel_id),
+        "url": f"https://www.youtube.com/channel/{channel_id}",
+        "handle": handle,
+        "language": detail_snippet.get("defaultLanguage") or "",
+        "tags": tags,
+        "enabled": True,
+    }
+
+
+def disable_channels_not_in_subscription(conn, channel_ids: list[str]) -> int:
+    if not channel_ids:
+        return 0
+    conn.execute("""
+        CREATE TEMP TABLE IF NOT EXISTS current_youtube_subscriptions (
+            channel_id TEXT PRIMARY KEY
+        )
+    """)
+    conn.execute("DELETE FROM current_youtube_subscriptions")
+    conn.executemany(
+        "INSERT OR IGNORE INTO current_youtube_subscriptions (channel_id) VALUES (?)",
+        [(channel_id,) for channel_id in channel_ids],
+    )
+    cursor = conn.execute("""
+        UPDATE youtube_channels
+        SET enabled = 0
+        WHERE channel_id NOT LIKE 'unresolved_%'
+          AND channel_id NOT IN (SELECT channel_id FROM current_youtube_subscriptions)
+    """)
+    return cursor.rowcount
+
+
+def sync_subscribed_channels(
+    client_secrets_path: str | Path | None = None,
+    token_path: str | Path | None = None,
+    account_label: str = "",
+    disable_missing: bool = False,
+    on_event=None,
+) -> dict:
+    service = authenticated_youtube_service(client_secrets_path, token_path, on_event=on_event)
+    subscription_items = fetch_subscription_items(service, on_event=on_event)
+    channel_ids = [
+        item.get("snippet", {}).get("resourceId", {}).get("channelId")
+        for item in subscription_items
+    ]
+    channel_ids = [channel_id for channel_id in channel_ids if channel_id]
+    details = fetch_channel_details(service, channel_ids)
+
+    conn = init_db()
+    imported = updated = failed = disabled = 0
+    failures = []
+
+    for item in subscription_items:
+        try:
+            channel = channel_from_subscription(item, details, account_label=account_label)
+            emit(on_event, "subscription_upsert", name=channel["name"], channel_id=channel["channel_id"])
+            if upsert_channel(conn, channel):
+                imported += 1
+            else:
+                updated += 1
+        except Exception as exc:
+            failed += 1
+            failures.append(str(exc))
+
+    if disable_missing:
+        disabled = disable_channels_not_in_subscription(conn, channel_ids)
+
+    conn.commit()
+    total = conn.execute("SELECT COUNT(*) FROM youtube_channels").fetchone()[0]
+    conn.close()
+
+    summary = {
+        "imported": imported,
+        "updated": updated,
+        "failed": failed,
+        "disabled": disabled,
+        "failures": failures,
+        "total_subscriptions": len(subscription_items),
+        "total_channels": total,
+    }
+    emit(on_event, "subscriptions_done", summary=summary)
+    return summary
+
+
 def youtube_feed_url(channel_id: str) -> str:
     return f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
 
@@ -255,15 +451,62 @@ def parse_entry_date(entry):
     return None
 
 
-def video_id_from_entry(entry) -> str:
-    raw = entry.get("yt_videoid") or entry.get("id") or entry.get("link") or entry.get("title", "")
-    match = re.search(r"video:([0-9A-Za-z_-]+)$", raw)
+def is_youtube_video_id(value: str | None) -> bool:
+    return bool(value and YOUTUBE_VIDEO_ID_RE.match(str(value).strip()))
+
+
+def extract_youtube_video_id(value: str | None) -> str | None:
+    if not value:
+        return None
+
+    text = str(value).strip()
+    if is_youtube_video_id(text):
+        return text
+
+    match = re.search(r"(?:^|:)video:([0-9A-Za-z_-]{11})$", text)
     if match:
         return match.group(1)
-    match = re.search(r"[?&]v=([0-9A-Za-z_-]+)", entry.get("link", ""))
+
+    parsed = urlparse(text)
+    host = parsed.netloc.lower()
+    if host.endswith("youtube.com") or host.endswith("youtube-nocookie.com"):
+        video_ids = parse_qs(parsed.query).get("v") or []
+        if video_ids and is_youtube_video_id(video_ids[0]):
+            return video_ids[0]
+
+        path_parts = [part for part in parsed.path.split("/") if part]
+        if len(path_parts) >= 2 and path_parts[0] in {"embed", "shorts", "live"}:
+            if is_youtube_video_id(path_parts[1]):
+                return path_parts[1]
+
+    if host.endswith("youtu.be"):
+        video_id = parsed.path.strip("/").split("/", 1)[0]
+        if is_youtube_video_id(video_id):
+            return video_id
+
+    match = re.search(r"(?:[?&]v=|/embed/|/shorts/|/live/|youtu\.be/)([0-9A-Za-z_-]{11})", text)
     if match:
         return match.group(1)
-    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+    return None
+
+
+def video_id_from_entry(entry) -> str | None:
+    candidates = [
+        entry.get("yt_videoid"),
+        entry.get("yt_videoId"),
+        entry.get("id"),
+        entry.get("link"),
+    ]
+    for link in entry.get("links", []) or []:
+        candidates.append(link.get("href"))
+
+    for candidate in candidates:
+        video_id = extract_youtube_video_id(candidate)
+        if video_id:
+            return video_id
+
+    return None
 
 
 def should_skip_title(title: str, exclude_keywords=None) -> bool:
@@ -271,14 +514,17 @@ def should_skip_title(title: str, exclude_keywords=None) -> bool:
     return any(keyword in title for keyword in keywords)
 
 
-def upsert_video(conn, channel, entry) -> bool:
+def upsert_video(conn, channel, entry) -> str | None:
     video_id = video_id_from_entry(entry)
+    if not video_id:
+        return None
+
     existing = conn.execute(
         "SELECT video_id FROM youtube_videos WHERE video_id = ?",
         (video_id,),
     ).fetchone()
     if existing:
-        return False
+        return ""
 
     conn.execute("""
         INSERT INTO youtube_videos (
@@ -293,7 +539,7 @@ def upsert_video(conn, channel, entry) -> bool:
         entry.get("link", f"https://www.youtube.com/watch?v={video_id}"),
         parse_entry_date(entry),
     ))
-    return True
+    return video_id
 
 
 def load_transcript_api():
@@ -406,6 +652,27 @@ def mark_transcript_failed(conn, video_id: str, error: str):
     )
 
 
+def mark_transcript_deferred(conn, video_id: str, error: str):
+    conn.execute("""
+        INSERT INTO youtube_transcripts (
+            video_id, language, source, text, segments_json, char_count, fetched_at, error
+        )
+        VALUES (?, '', 'none', '', '[]', 0, CURRENT_TIMESTAMP, ?)
+        ON CONFLICT(video_id) DO UPDATE SET
+            fetched_at = CURRENT_TIMESTAMP,
+            error = excluded.error
+    """, (video_id, error[:1000]))
+    conn.execute(
+        "UPDATE youtube_videos SET transcript_status = ? WHERE video_id = ?",
+        ("not_started", video_id),
+    )
+
+
+def is_transcript_block_error(exc: Exception) -> bool:
+    text = f"{exc.__class__.__name__}\n{exc}"
+    return any(hint.lower() in text.lower() for hint in TRANSCRIPT_BLOCK_ERROR_HINTS)
+
+
 def fetch_transcript_for_video(conn, video, preferred_languages=None) -> dict:
     result = {
         "video_id": video["video_id"],
@@ -417,6 +684,11 @@ def fetch_transcript_for_video(conn, video, preferred_languages=None) -> dict:
         "error": None,
     }
     try:
+        if not is_youtube_video_id(video["video_id"]):
+            raise RuntimeError(
+                f"Invalid YouTube video_id stored in database: {video['video_id']}. "
+                "Run the YouTube RSS crawler again so this video can be stored with a real 11-character ID."
+            )
         transcript = pick_transcript(list_transcripts(video["video_id"]), preferred_languages)
         segments = fetch_segments(transcript)
         text = transcript_text(segments)
@@ -433,7 +705,11 @@ def fetch_transcript_for_video(conn, video, preferred_languages=None) -> dict:
         })
     except Exception as exc:
         error = str(exc) or exc.__class__.__name__
-        mark_transcript_failed(conn, video["video_id"], error)
+        if is_transcript_block_error(exc):
+            mark_transcript_deferred(conn, video["video_id"], error)
+            result["status"] = "blocked"
+        else:
+            mark_transcript_failed(conn, video["video_id"], error)
         result["error"] = error
     conn.commit()
     return result
@@ -444,6 +720,8 @@ def fetch_missing_transcripts(
     limit: int = 10,
     preferred_languages=None,
     retry_failed: bool = False,
+    delay_seconds: float = 0,
+    stop_on_block: bool = True,
     on_event=None,
 ) -> dict:
     conn = init_db()
@@ -464,7 +742,18 @@ def fetch_missing_transcripts(
     results = []
     emit(on_event, "transcript_start", total_videos=len(videos), days=days, limit=limit)
 
+    stopped_by_block = False
     for index, video in enumerate(videos, start=1):
+        if index > 1 and delay_seconds > 0:
+            emit(
+                on_event,
+                "transcript_wait",
+                current=index,
+                total=len(videos),
+                delay_seconds=delay_seconds,
+            )
+            time.sleep(delay_seconds)
+
         emit(
             on_event,
             "transcript_video_start",
@@ -482,12 +771,24 @@ def fetch_missing_transcripts(
             total=len(videos),
             result=result,
         )
+        if result["status"] == "blocked" and stop_on_block:
+            stopped_by_block = True
+            emit(
+                on_event,
+                "transcript_blocked",
+                current=index,
+                total=len(videos),
+                result=result,
+            )
+            break
 
     conn.close()
     summary = {
         "total": len(videos),
         "ready": sum(1 for item in results if item["status"] == "ready"),
         "failed": sum(1 for item in results if item["status"] == "failed"),
+        "blocked": sum(1 for item in results if item["status"] == "blocked"),
+        "stopped_by_block": stopped_by_block,
         "results": results,
     }
     emit(on_event, "transcript_done", summary=summary)
@@ -512,6 +813,7 @@ def crawl_youtube_channels(days: int = DEFAULT_RECENT_DAYS, on_event=None) -> di
         result = {
             "channel": channel["name"],
             "new_count": 0,
+            "new_video_ids": [],
             "duplicate_count": 0,
             "skipped_count": 0,
             "fetched_count": 0,
@@ -537,10 +839,14 @@ def crawl_youtube_channels(days: int = DEFAULT_RECENT_DAYS, on_event=None) -> di
             if published < cutoff or should_skip_title(title):
                 result["skipped_count"] += 1
                 continue
-            if upsert_video(conn, channel, entry):
+            new_video_id = upsert_video(conn, channel, entry)
+            if new_video_id:
                 result["new_count"] += 1
-            else:
+                result["new_video_ids"].append(new_video_id)
+            elif new_video_id == "":
                 result["duplicate_count"] += 1
+            else:
+                result["skipped_count"] += 1
 
         conn.commit()
         total_new += result["new_count"]
@@ -556,6 +862,11 @@ def crawl_youtube_channels(days: int = DEFAULT_RECENT_DAYS, on_event=None) -> di
         "total_duplicate": total_duplicate,
         "total_skipped": total_skipped,
         "total_videos": total_videos,
+        "new_video_ids": [
+            video_id
+            for result in results
+            for video_id in result.get("new_video_ids", [])
+        ],
         "results": results,
     }
     emit(on_event, "done", summary=summary)
@@ -568,18 +879,39 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Import YouTube channels and crawl RSS videos.")
     parser.add_argument("--import-csv", dest="csv_path")
     parser.add_argument("--crawl", action="store_true")
+    parser.add_argument("--sync-subscriptions", action="store_true")
+    parser.add_argument("--client-secrets", default=str(DEFAULT_YOUTUBE_CLIENT_SECRETS_PATH))
+    parser.add_argument("--token-path", default=str(DEFAULT_YOUTUBE_TOKEN_PATH))
+    parser.add_argument("--account-label", default="")
+    parser.add_argument("--disable-missing-subscriptions", action="store_true")
     parser.add_argument("--fetch-transcripts", action="store_true")
     parser.add_argument("--days", type=int, default=DEFAULT_RECENT_DAYS)
     parser.add_argument("--limit", type=int, default=10)
+    parser.add_argument("--transcript-delay", type=float, default=0)
     args = parser.parse_args()
 
     if args.csv_path:
         print(json.dumps(import_channels_from_csv(args.csv_path), ensure_ascii=True, indent=2))
+    if args.sync_subscriptions:
+        print(json.dumps(
+            sync_subscribed_channels(
+                client_secrets_path=args.client_secrets,
+                token_path=args.token_path,
+                account_label=args.account_label,
+                disable_missing=args.disable_missing_subscriptions,
+            ),
+            ensure_ascii=True,
+            indent=2,
+        ))
     if args.crawl:
         print(json.dumps(crawl_youtube_channels(days=args.days), ensure_ascii=True, indent=2))
     if args.fetch_transcripts:
         print(json.dumps(
-            fetch_missing_transcripts(days=args.days, limit=args.limit),
+            fetch_missing_transcripts(
+                days=args.days,
+                limit=args.limit,
+                delay_seconds=args.transcript_delay,
+            ),
             ensure_ascii=True,
             indent=2,
         ))
