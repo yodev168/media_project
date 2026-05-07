@@ -6,17 +6,21 @@
 import html
 import importlib.util
 import io
+import json
 import math
 import os
 import re
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import quote
 
 import pandas as pd
 import streamlit as st
 
 import crawler
+from local_translation import LOCAL_TRANSLATION_COLUMNS, apply_quick_triage_translations
+from news_triage import TRIAGE_COLUMNS, triage_records
 import review_crawler
 import social_crawler
 import youtube_crawler
@@ -26,8 +30,11 @@ BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "data/news.db"
 
 LANG_FLAGS = {"en": "🇬🇧", "ja": "🇯🇵", "zh-tw": "🇹🇼", "zh-cn": "🇨🇳", "ko": "🇰🇷"}
-SCREENING_SHEET_CSV_URL = os.getenv("SCREENING_SHEET_CSV_URL", "")
-DETAIL_SHEET_CSV_URL = os.getenv("DETAIL_SHEET_CSV_URL", "")
+DEFAULT_SCREENING_SHEET_URL = "https://docs.google.com/spreadsheets/d/18jqEHq1nncnN2SKhjlADJ_nRt2k2LJVgWkRJ9DovUUk/edit"
+DEFAULT_DETAIL_SHEET_URL = "https://docs.google.com/spreadsheets/d/1ysDBY_yyr_UR6NAMwGy4exZ7e6rW11xSos795Mcfc9Q/edit"
+SCREENING_SHEET_CSV_URL = os.getenv("SCREENING_SHEET_CSV_URL", DEFAULT_SCREENING_SHEET_URL)
+DETAIL_SHEET_CSV_URL = os.getenv("DETAIL_SHEET_CSV_URL", DEFAULT_DETAIL_SHEET_URL)
+AI_DECISION_SHEET_NAME = os.getenv("AI_DECISION_SHEET_NAME", "")
 
 st.set_page_config(
     page_title="遊戲新聞後台",
@@ -89,7 +96,11 @@ def get_stats():
     total = today = picked = unmarked = hot = 0
     if table_exists(conn, "news"):
         total = conn.execute("SELECT COUNT(*) FROM news").fetchone()[0]
-        today = conn.execute("SELECT COUNT(*) FROM news WHERE date(crawled_at) = date('now')").fetchone()[0]
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        today = conn.execute(
+            "SELECT COUNT(*) FROM news WHERE date(COALESCE(published, crawled_at)) = ?",
+            (today_str,),
+        ).fetchone()[0]
         picked = conn.execute("SELECT COUNT(*) FROM news WHERE picked = 1").fetchone()[0]
         unmarked = conn.execute("SELECT COUNT(*) FROM news WHERE picked = 0 AND skipped = 0").fetchone()[0]
         hot = conn.execute("""
@@ -453,7 +464,7 @@ def load_dashboard_rows(view_mode, filter_langs, filter_sources, days, keyword, 
         query += " AND n.skipped = 1"
 
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-    query += " AND date(n.crawled_at) >= ?"
+    query += " AND date(COALESCE(n.published, n.crawled_at)) >= ?"
     params.append(cutoff)
 
     if only_hot:
@@ -547,13 +558,14 @@ def find_related_news_for_social(row, limit=5):
     if not table_exists(conn, "news"):
         conn.close()
         return []
+    cutoff = (datetime.now() - timedelta(days=14)).strftime("%Y-%m-%d")
     candidates = conn.execute("""
         SELECT id, source, lang, title, url, published, crawled_at, topic_key
         FROM news
-        WHERE date(crawled_at) >= date('now', '-14 days')
+        WHERE date(COALESCE(published, crawled_at)) >= ?
         ORDER BY datetime(COALESCE(published, crawled_at)) DESC
         LIMIT 200
-    """).fetchall()
+    """, (cutoff,)).fetchall()
     conn.close()
 
     scored = []
@@ -598,6 +610,11 @@ def row_time_value(row):
     return row["published"] or row["crawled_at"] or ""
 
 
+def date_part(value):
+    match = re.search(r"\d{4}-\d{2}-\d{2}", str(value or ""))
+    return match.group(0) if match else ""
+
+
 def load_news_topics_for_export(scope, days=7):
     if not DB_PATH.exists():
         return []
@@ -614,10 +631,10 @@ def load_news_topics_for_export(scope, days=7):
     params = []
 
     if scope == "today":
-        query += " AND date(n.crawled_at) = ?"
+        query += " AND date(COALESCE(n.published, n.crawled_at)) = ?"
         params.append(datetime.now().strftime("%Y-%m-%d"))
     else:
-        query += " AND date(n.crawled_at) >= ?"
+        query += " AND date(COALESCE(n.published, n.crawled_at)) >= ?"
         params.append((datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d"))
 
     query += """
@@ -628,6 +645,53 @@ def load_news_topics_for_export(scope, days=7):
     rows = conn.execute(query, params).fetchall()
     conn.close()
     return rows
+
+
+def load_news_topics_for_decision(news_date=""):
+    if not DB_PATH.exists():
+        return []
+    conn = get_conn()
+    if not table_exists(conn, "news"):
+        conn.close()
+        return []
+
+    query = """
+        SELECT *
+        FROM news n
+        WHERE COALESCE(n.canonical_id, n.id) = n.id
+    """
+    params = []
+    if news_date:
+        query += " AND date(COALESCE(n.published, n.crawled_at)) = ?"
+        params.append(news_date)
+
+    query += """
+        ORDER BY COALESCE(n.hotness_score, 1) DESC,
+                 datetime(COALESCE(n.published, n.crawled_at)) DESC
+        LIMIT 1000
+    """
+    rows = conn.execute(query, params).fetchall()
+    conn.close()
+    return rows
+
+
+def load_local_news_dates():
+    if not DB_PATH.exists():
+        return []
+    conn = get_conn()
+    if not table_exists(conn, "news"):
+        conn.close()
+        return []
+    rows = conn.execute("""
+        SELECT date(COALESCE(published, crawled_at)) AS news_date, COUNT(*) AS count
+        FROM news n
+        WHERE COALESCE(n.canonical_id, n.id) = n.id
+          AND date(COALESCE(published, crawled_at)) IS NOT NULL
+        GROUP BY news_date
+        ORDER BY news_date DESC
+    """).fetchall()
+    conn.close()
+    return [(row["news_date"], row["count"]) for row in rows if row["news_date"]]
 
 
 def load_topic_articles_by_key(topic_key):
@@ -684,6 +748,7 @@ def build_news_export_tables(topic_rows):
             "sources": ", ".join(sources),
             "languages": ", ".join(langs),
             "published_time": row_time_value(row),
+            "news_date": date_part(row_time_value(row)),
             "representative_title": row["title"],
             "representative_summary": clean_summary(row["summary"]),
             "original_summaries": original_summaries,
@@ -700,6 +765,7 @@ def build_news_export_tables(topic_rows):
                 "source": article["source"],
                 "lang": article["lang"],
                 "published_time": article["published"] or "",
+                "news_date": date_part(article["published"] or article["crawled_at"]),
                 "crawled_at": article["crawled_at"] or "",
                 "title": article["title"],
                 "summary": clean_summary(article["summary"]),
@@ -710,7 +776,12 @@ def build_news_export_tables(topic_rows):
                 "topic_note": row["note"] or "",
             })
 
-    return pd.DataFrame(screening_rows), pd.DataFrame(detail_rows)
+    screening_df = pd.DataFrame(screening_rows)
+    if not screening_df.empty:
+        triage_rows = triage_records(screening_df.to_dict(orient="records"))
+        for column in TRIAGE_COLUMNS:
+            screening_df[column] = [row[column] for row in triage_rows]
+    return screening_df, pd.DataFrame(detail_rows)
 
 
 def news_export_markdown(screening_df, detail_df):
@@ -737,6 +808,7 @@ def news_export_markdown(screening_df, detail_df):
                 f"- sources: {row['sources']}",
                 f"- languages: {row['languages']}",
                 f"- published_time: {row['published_time']}",
+                f"- news_date: {row.get('news_date', '')}",
                 f"- status: {row['status']}",
                 f"- source_urls: {row['source_urls']}",
                 "",
@@ -756,6 +828,7 @@ def news_export_markdown(screening_df, detail_df):
                 f"- topic_id: {row['topic_id']}",
                 f"- lang: {row['lang']}",
                 f"- published_time: {row['published_time']}",
+                f"- news_date: {row.get('news_date', '')}",
                 f"- url: {row['url']}",
                 "",
                 row["summary"] or "",
@@ -776,13 +849,13 @@ def news_export_excel(screening_df, detail_df):
 
 def render_news_export_pack(news_rows, days):
     with st.expander("AI 分析素材包：輸出兩張表", expanded=False):
-        st.caption("篩選主表給 GPT/Claude 產出判斷欄位；素材明細表保留每則原文來源與摘要，方便追資料。")
+        st.caption("篩選主表給 GPT/Claude 產出判斷欄位；素材明細表保留每則原文來源與摘要，日期以新聞發布日為準。")
 
         export_cols = st.columns([1.4, 1, 1])
         with export_cols[0]:
             scope = st.radio(
                 "輸出範圍",
-                ["目前篩選結果", "今天新爬", "近 N 天全部"],
+                ["目前篩選結果", "今日發布新聞", "近 N 天發布新聞"],
                 horizontal=True,
                 key="news_export_scope",
             )
@@ -802,9 +875,9 @@ def render_news_export_pack(news_rows, days):
         if scope == "目前篩選結果":
             topic_rows = news_rows
             filename_scope = "filtered"
-        elif scope == "今天新爬":
+        elif scope == "今日發布新聞":
             topic_rows = load_news_topics_for_export("today", days=export_days)
-            filename_scope = "today_new"
+            filename_scope = "today_published"
         else:
             topic_rows = load_news_topics_for_export("recent", days=export_days)
             filename_scope = f"recent_{export_days}d"
@@ -2105,6 +2178,7 @@ AI_SCREENING_REQUIRED_COLUMNS = [
     "來源",
     "語言",
     "發布時間",
+    "新聞日期",
     "代表標題_原文",
     "代表摘要_原文",
     "全部原始摘要",
@@ -2112,12 +2186,78 @@ AI_SCREENING_REQUIRED_COLUMNS = [
     "狀態",
     "人工備註",
     "熱度分數",
+    "快篩分數",
+    "快篩級別",
+    "快篩原因",
+    "快篩標籤",
+    "降權原因",
+    "建議精修",
+    "本機翻譯標題",
+    "本機翻譯摘要",
+    "原文語言",
+    "翻譯狀態",
+    "翻譯模型",
+    "翻譯時間",
 ]
 
 
-def normalize_google_sheet_csv_url(url):
+SCREENING_COLUMN_ALIASES = {
+    "priority": "優先級",
+    "topic_title_zh": "主題標題_繁中",
+    "summary_zh": "摘要_繁中",
+    "key_points": "重點條列",
+    "social_angle": "社群切角",
+    "content_format": "內容形式",
+    "why_it_matters": "值得發原因",
+    "risk_notes": "風險/待查證",
+    "recommended_action": "建議動作",
+    "source_count": "來源數",
+    "sources": "來源",
+    "languages": "語言",
+    "published_time": "發布時間",
+    "news_date": "新聞日期",
+    "representative_title": "代表標題_原文",
+    "representative_summary": "代表摘要_原文",
+    "original_summaries": "全部原始摘要",
+    "source_urls": "來源連結",
+    "status": "狀態",
+    "note": "人工備註",
+    "hotness_score": "熱度分數",
+}
+
+DETAIL_COLUMN_ALIASES = {
+    "article_id": "article_id",
+    "source": "來源",
+    "lang": "語言",
+    "published_time": "發布時間",
+    "news_date": "新聞日期",
+    "crawled_at": "爬取時間",
+    "title": "標題_原文",
+    "summary": "摘要_原文",
+    "url": "連結",
+    "topic_source_count": "主題來源數",
+    "topic_sources": "主題來源",
+    "topic_status": "主題狀態",
+    "topic_note": "主題備註",
+}
+
+
+def normalize_decision_columns(df, aliases):
+    df = df.copy()
+    rename_map = {
+        source: target
+        for source, target in aliases.items()
+        if source in df.columns and target not in df.columns
+    }
+    if rename_map:
+        df = df.rename(columns=rename_map)
+    return df
+
+
+def normalize_google_sheet_csv_url(url, sheet_name=""):
     """Accept a published CSV URL or a normal Google Sheets edit URL."""
     url = str(url or "").strip()
+    sheet_name = str(sheet_name or "").strip()
     if not url:
         return ""
     if "docs.google.com/spreadsheets" not in url:
@@ -2132,7 +2272,9 @@ def normalize_google_sheet_csv_url(url):
     spreadsheet_id = match.group(1)
     gid_match = re.search(r"(?:[?#&]gid=)(\d+)", url)
     csv_url = f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/gviz/tq?tqx=out:csv"
-    if gid_match:
+    if sheet_name:
+        csv_url += f"&sheet={quote(sheet_name)}"
+    elif gid_match:
         csv_url += f"&gid={gid_match.group(1)}"
     return csv_url
 
@@ -2148,22 +2290,221 @@ def validate_ai_decision_table(df, table_name, required_columns):
         )
 
 
-@st.cache_data(ttl=300)
-def load_ai_decision_tables(screening_csv_url, detail_csv_url):
-    screening_csv_url = normalize_google_sheet_csv_url(screening_csv_url)
-    detail_csv_url = normalize_google_sheet_csv_url(detail_csv_url)
+def ensure_dashboard_triage_columns(screening_df):
+    screening_df = screening_df.copy()
+    needs_triage = any(column not in screening_df.columns for column in TRIAGE_COLUMNS)
+    for column in TRIAGE_COLUMNS:
+        if column not in screening_df.columns:
+            screening_df[column] = ""
+        screening_df[column] = screening_df[column].astype("string").fillna("").astype(str)
 
-    screening_df = pd.read_csv(screening_csv_url).fillna("")
-    detail_df = pd.read_csv(detail_csv_url).fillna("") if detail_csv_url else pd.DataFrame()
+    if not needs_triage:
+        needs_triage = screening_df["快篩分數"].astype(str).str.strip().eq("").all()
+    if not needs_triage:
+        return screening_df
+
+    triage_rows = triage_records(screening_df.to_dict(orient="records"))
+    for column in TRIAGE_COLUMNS:
+        empty_mask = screening_df[column].astype(str).str.strip() == ""
+        triage_values = pd.Series(
+            [str(triage[column]) for triage in triage_rows],
+            index=screening_df.index,
+            dtype="string",
+        )
+        screening_df.loc[empty_mask, column] = triage_values.loc[empty_mask]
+    return screening_df
+
+
+def ensure_news_date_column(df):
+    df = df.copy()
+    if "新聞日期" not in df.columns:
+        df["新聞日期"] = ""
+
+    current_dates = df["新聞日期"].astype("string").fillna("").astype(str).map(date_part)
+    fill_mask = current_dates == ""
+
+    for column in ["news_date", "發布時間", "published_time", "爬取時間", "crawled_at"]:
+        if column not in df.columns:
+            continue
+        values = df[column].astype("string").fillna("").astype(str).map(date_part)
+        current_dates = current_dates.mask(fill_mask & (values != ""), values)
+        fill_mask = current_dates == ""
+
+    df["新聞日期"] = current_dates
+    return df
+
+
+def recompute_triage_for_scope(screening_df):
+    screening_df = screening_df.copy()
+    for column in TRIAGE_COLUMNS:
+        if column not in screening_df.columns:
+            screening_df[column] = ""
+    if screening_df.empty:
+        return screening_df
+
+    triage_rows = triage_records(screening_df.to_dict(orient="records"))
+    for column in TRIAGE_COLUMNS:
+        screening_df[column] = [str(triage[column]) for triage in triage_rows]
+    return screening_df
+
+
+def available_news_dates(screening_df):
+    if "新聞日期" not in screening_df.columns:
+        return []
+    dates = screening_df["新聞日期"].astype(str).map(date_part)
+    return sorted({date for date in dates if date}, reverse=True)
+
+
+@st.cache_data(ttl=300)
+def load_ai_decision_tables(screening_csv_url, detail_csv_url, sheet_name=""):
+    screening_csv_url = normalize_google_sheet_csv_url(screening_csv_url, sheet_name)
+    detail_csv_url = normalize_google_sheet_csv_url(detail_csv_url, sheet_name)
+
+    screening_df = pd.read_csv(screening_csv_url, dtype=str, keep_default_na=False).fillna("")
+    detail_df = pd.read_csv(detail_csv_url, dtype=str, keep_default_na=False).fillna("") if detail_csv_url else pd.DataFrame()
+    screening_df = normalize_decision_columns(screening_df, SCREENING_COLUMN_ALIASES)
+    detail_df = normalize_decision_columns(detail_df, DETAIL_COLUMN_ALIASES)
     validate_ai_decision_table(screening_df, "篩選主表", ["topic_id", "優先級", "主題標題_繁中"])
     if detail_csv_url:
         validate_ai_decision_table(detail_df, "素材明細表", ["topic_id", "標題_原文", "連結"])
     for column in AI_SCREENING_REQUIRED_COLUMNS:
         if column not in screening_df.columns:
             screening_df[column] = ""
+    screening_df = ensure_news_date_column(screening_df)
+    screening_df = ensure_dashboard_triage_columns(screening_df)
     if "topic_id" not in detail_df.columns:
         detail_df["topic_id"] = ""
+    detail_df = ensure_news_date_column(detail_df)
     return screening_df, detail_df
+
+
+def ensure_sheet_cache_tables():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = get_conn()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sheet_sync_runs (
+            run_id TEXT PRIMARY KEY,
+            synced_at TEXT NOT NULL,
+            status TEXT NOT NULL,
+            screening_rows INTEGER DEFAULT 0,
+            detail_rows INTEGER DEFAULT 0,
+            sheet_name TEXT DEFAULT '',
+            screening_url TEXT DEFAULT '',
+            detail_url TEXT DEFAULT '',
+            error TEXT DEFAULT ''
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sheet_row_cache (
+            run_id TEXT NOT NULL,
+            table_name TEXT NOT NULL,
+            row_index INTEGER NOT NULL,
+            topic_id TEXT DEFAULT '',
+            news_date TEXT DEFAULT '',
+            row_json TEXT NOT NULL,
+            PRIMARY KEY (run_id, table_name, row_index)
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def record_sheet_sync_run(run_id, status, screening_rows=0, detail_rows=0, sheet_name="", screening_url="", detail_url="", error=""):
+    ensure_sheet_cache_tables()
+    conn = get_conn()
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO sheet_sync_runs
+        (run_id, synced_at, status, screening_rows, detail_rows, sheet_name, screening_url, detail_url, error)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            run_id,
+            datetime.now().isoformat(timespec="seconds"),
+            status,
+            int(screening_rows or 0),
+            int(detail_rows or 0),
+            sheet_name or "",
+            screening_url or "",
+            detail_url or "",
+            str(error or ""),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def save_sheet_cache(screening_df, detail_df, sheet_name="", screening_url="", detail_url=""):
+    ensure_sheet_cache_tables()
+    run_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
+    conn = get_conn()
+    now = datetime.now().isoformat(timespec="seconds")
+    conn.execute(
+        """
+        INSERT INTO sheet_sync_runs
+        (run_id, synced_at, status, screening_rows, detail_rows, sheet_name, screening_url, detail_url, error)
+        VALUES (?, ?, 'success', ?, ?, ?, ?, ?, '')
+        """,
+        (run_id, now, len(screening_df), len(detail_df), sheet_name or "", screening_url or "", detail_url or ""),
+    )
+    for table_name, df in [("screening", screening_df), ("detail", detail_df)]:
+        for row_index, row in enumerate(df.fillna("").to_dict(orient="records")):
+            topic_id = str(row.get("topic_id") or "")
+            news_date = date_part(row.get("新聞日期") or row.get("發布時間") or row.get("published_time"))
+            conn.execute(
+                """
+                INSERT INTO sheet_row_cache (run_id, table_name, row_index, topic_id, news_date, row_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    table_name,
+                    row_index,
+                    topic_id,
+                    news_date,
+                    json.dumps(row, ensure_ascii=False),
+                ),
+            )
+    conn.commit()
+    conn.close()
+    load_latest_sheet_cache.clear()
+    return run_id
+
+
+@st.cache_data(ttl=300)
+def load_latest_sheet_cache():
+    ensure_sheet_cache_tables()
+    conn = get_conn()
+    run = conn.execute("""
+        SELECT *
+        FROM sheet_sync_runs
+        WHERE status = 'success'
+        ORDER BY synced_at DESC, run_id DESC
+        LIMIT 1
+    """).fetchone()
+    if not run:
+        conn.close()
+        return None, pd.DataFrame(), pd.DataFrame()
+
+    frames = {}
+    for table_name in ["screening", "detail"]:
+        rows = conn.execute(
+            """
+            SELECT row_json
+            FROM sheet_row_cache
+            WHERE run_id = ? AND table_name = ?
+            ORDER BY row_index
+            """,
+            (run["run_id"], table_name),
+        ).fetchall()
+        frames[table_name] = pd.DataFrame([json.loads(row["row_json"]) for row in rows])
+    conn.close()
+
+    screening_df = ensure_news_date_column(normalize_decision_columns(frames["screening"], SCREENING_COLUMN_ALIASES))
+    detail_df = ensure_news_date_column(normalize_decision_columns(frames["detail"], DETAIL_COLUMN_ALIASES))
+    if "topic_id" not in detail_df.columns:
+        detail_df["topic_id"] = ""
+    return dict(run), screening_df.fillna(""), detail_df.fillna("")
 
 
 def split_multiline_links(value):
@@ -2189,7 +2530,10 @@ def add_editorial_sort_columns(df):
     df = df.copy()
     df["_來源數"] = pd.to_numeric(df.get("來源數", 0), errors="coerce").fillna(0)
     df["_熱度分數"] = pd.to_numeric(df.get("熱度分數", 0), errors="coerce").fillna(0)
+    df["_快篩分數"] = pd.to_numeric(df.get("快篩分數", 0), errors="coerce").fillna(0)
     df["_優先級排序"] = df.get("優先級", "").map({"S": 0, "A": 1, "B": 2, "Skip": 3}).fillna(9)
+    df["_快篩級別排序"] = df.get("快篩級別", "").map({"P0 必看": 0, "P1 候選": 1, "P2 備用": 2, "Skip": 3}).fillna(9)
+    df["_建議精修排序"] = df.get("建議精修", "").astype(str).str.upper().eq("TRUE").map({True: 0, False: 1})
     return df
 
 
@@ -2205,6 +2549,11 @@ def filter_editorial_rows(df, keyword):
         "來源",
         "代表標題_原文",
         "代表摘要_原文",
+        "本機翻譯標題",
+        "本機翻譯摘要",
+        "快篩原因",
+        "快篩標籤",
+        "降權原因",
     ]
     mask = pd.Series(False, index=df.index)
     for column in target_columns:
@@ -2219,6 +2568,7 @@ def render_topic_table(title, df, empty_message, limit=80):
         st.info(empty_message)
         return
     columns = [
+        "新聞日期",
         "優先級",
         "主題標題_繁中",
         "摘要_繁中",
@@ -2226,8 +2576,39 @@ def render_topic_table(title, df, empty_message, limit=80):
         "內容形式",
         "建議動作",
         "風險/待查證",
+        "快篩分數",
+        "快篩級別",
+        "快篩原因",
+        "降權原因",
         "來源數",
         "來源",
+        "topic_id",
+    ]
+    st.dataframe(
+        df.head(limit)[[c for c in columns if c in df.columns]],
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
+def render_refined_topic_table(title, df, empty_message, limit=80):
+    st.markdown(f"#### {title}")
+    if df.empty:
+        st.info(empty_message)
+        return
+    columns = [
+        "新聞日期",
+        "優先級",
+        "主題標題_繁中",
+        "摘要_繁中",
+        "社群切角",
+        "內容形式",
+        "建議動作",
+        "值得發原因",
+        "風險/待查證",
+        "來源數",
+        "來源",
+        "發布時間",
         "topic_id",
     ]
     st.dataframe(
@@ -2240,18 +2621,27 @@ def render_topic_table(title, df, empty_message, limit=80):
 def render_pending_table(df, keyword):
     pending_df = prepare_pending_rows(df, keyword)
     st.markdown("#### 待精修候選池")
-    st.caption("這裡只用原始素材排序，還不是可發布判斷。適合挑下一批要請 Codex 精修的主題。")
+    st.caption("這裡依快篩分數排序；建議先精修 Top 30，而不是全量分析。")
     columns = [
-        "topic_id",
+        "新聞日期",
+        "快篩級別",
+        "本機翻譯標題",
+        "代表標題_原文",
+        "本機翻譯摘要",
+        "代表摘要_原文",
+        "快篩原因",
+        "快篩標籤",
+        "降權原因",
+        "快篩分數",
+        "建議精修",
+        "熱度分數",
         "來源數",
         "來源",
-        "語言",
         "發布時間",
-        "代表標題_原文",
-        "代表摘要_原文",
-        "熱度分數",
+        "翻譯狀態",
         "狀態",
         "人工備註",
+        "topic_id",
     ]
     if pending_df.empty:
         st.info("目前沒有符合條件的待精修主題。")
@@ -2264,22 +2654,64 @@ def render_pending_table(df, keyword):
     return pending_df
 
 
+def render_triage_table(title, df, empty_message, limit=80):
+    st.markdown(f"#### {title}")
+    if df.empty:
+        st.info(empty_message)
+        return
+    columns = [
+        "新聞日期",
+        "快篩級別",
+        "本機翻譯標題",
+        "代表標題_原文",
+        "本機翻譯摘要",
+        "代表摘要_原文",
+        "快篩原因",
+        "快篩標籤",
+        "降權原因",
+        "快篩分數",
+        "建議精修",
+        "來源數",
+        "來源",
+        "發布時間",
+        "翻譯狀態",
+        "topic_id",
+    ]
+    st.dataframe(
+        df.head(limit)[[c for c in columns if c in df.columns]],
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
 def prepare_pending_rows(df, keyword):
     pending_df = filter_editorial_rows(df, keyword)
     pending_df = add_editorial_sort_columns(pending_df)
-    return pending_df.sort_values(["_來源數", "_熱度分數"], ascending=[False, False])
+    return pending_df.sort_values(
+        ["_建議精修排序", "_快篩級別排序", "_快篩分數", "_來源數", "_熱度分數"],
+        ascending=[True, True, False, False, False],
+    )
 
 
 def render_topic_detail(selected_row, detail_df):
     st.markdown("#### 主題詳細判斷")
     detail_cols = st.columns([2, 1])
     with detail_cols[0]:
-        title = selected_row.get("主題標題_繁中") or selected_row.get("代表標題_原文") or "未命名主題"
+        title = (
+            selected_row.get("主題標題_繁中")
+            or selected_row.get("本機翻譯標題")
+            or selected_row.get("代表標題_原文")
+            or "未命名主題"
+        )
         st.markdown(f"### {title}")
         if selected_row.get("摘要_繁中"):
             st.write(selected_row["摘要_繁中"])
+        elif selected_row.get("本機翻譯摘要"):
+            st.write(selected_row["本機翻譯摘要"])
         elif selected_row.get("代表摘要_原文"):
             st.write(selected_row["代表摘要_原文"])
+        if selected_row.get("本機翻譯標題") and selected_row.get("代表標題_原文"):
+            st.caption(f"原文標題：{selected_row.get('代表標題_原文')}")
         if selected_row.get("重點條列"):
             st.markdown("**重點條列**")
             st.write(selected_row["重點條列"])
@@ -2293,10 +2725,18 @@ def render_topic_detail(selected_row, detail_df):
         st.write(selected_row.get("風險/待查證") or "尚未精修或未標記")
     with detail_cols[1]:
         st.metric("優先級", selected_row.get("優先級") or "待精修")
+        st.metric("快篩分數", selected_row.get("快篩分數") or 0)
         st.metric("來源數", selected_row.get("來源數") or 0)
+        st.caption(f"新聞日期：{selected_row.get('新聞日期') or '未標示'}")
+        st.caption(f"快篩級別：{selected_row.get('快篩級別') or '未快篩'}")
+        st.caption(f"建議精修：{selected_row.get('建議精修') or 'FALSE'}")
         st.caption(f"建議動作：{selected_row.get('建議動作') or '待判斷'}")
         st.caption(f"內容形式：{selected_row.get('內容形式') or '待判斷'}")
         st.caption(f"來源：{selected_row.get('來源') or '未標示'}")
+        if selected_row.get("翻譯狀態"):
+            st.caption(f"翻譯狀態：{selected_row.get('翻譯狀態')} · {selected_row.get('翻譯模型') or '本機'}")
+        if selected_row.get("降權原因"):
+            st.caption(f"降權原因：{selected_row.get('降權原因')}")
 
     selected_topic_id = str(selected_row.get("topic_id") or "")
     related = detail_df[detail_df["topic_id"].astype(str) == selected_topic_id].copy()
@@ -2311,30 +2751,200 @@ def render_topic_detail(selected_row, detail_df):
                 st.markdown(f"- {link}")
 
 
+def render_date_scope_controls(news_dates, key_prefix):
+    today = datetime.now().strftime("%Y-%m-%d")
+    date_values = [item[0] if isinstance(item, tuple) else item for item in news_dates]
+    date_counts = dict(news_dates) if news_dates and isinstance(news_dates[0], tuple) else {}
+
+    date_cols = st.columns([1.3, 1.2, 2.5])
+    with date_cols[0]:
+        date_mode = st.radio("新聞日期", ["今天", "指定日期", "全部日期"], horizontal=True, key=f"{key_prefix}_date_mode")
+    selected_news_date = today
+    scope_label = "今日"
+    with date_cols[1]:
+        if date_mode == "指定日期":
+            options = date_values or [today]
+            selected_news_date = st.selectbox("選擇發布日期", options, key=f"{key_prefix}_selected_date")
+            scope_label = selected_news_date
+        elif date_mode == "全部日期":
+            selected_news_date = ""
+            scope_label = "全部日期"
+            st.caption("不限定發布日期")
+        else:
+            st.caption(today)
+    with date_cols[2]:
+        if date_values:
+            date_text = f"目前資料發布日期：{date_values[-1]} 到 {date_values[0]}，共 {len(date_values)} 天。"
+            if selected_news_date and selected_news_date in date_counts:
+                date_text += f" 選取日 {date_counts[selected_news_date]} 題。"
+            st.caption(date_text)
+        else:
+            st.warning("目前資料沒有可辨識的新聞日期。")
+    return date_mode, selected_news_date, scope_label
+
+
+def build_local_quick_triage_tables(selected_news_date):
+    topic_rows = load_news_topics_for_decision(selected_news_date)
+    screening_df, detail_df = build_news_export_tables(topic_rows)
+    screening_df = normalize_decision_columns(screening_df, SCREENING_COLUMN_ALIASES)
+    detail_df = normalize_decision_columns(detail_df, DETAIL_COLUMN_ALIASES)
+    for column in AI_SCREENING_REQUIRED_COLUMNS:
+        if column not in screening_df.columns:
+            screening_df[column] = ""
+    screening_df = ensure_news_date_column(screening_df)
+    detail_df = ensure_news_date_column(detail_df)
+    if "topic_id" not in detail_df.columns:
+        detail_df["topic_id"] = ""
+    screening_df = recompute_triage_for_scope(screening_df)
+    screening_df, translation_stats = apply_quick_triage_translations(screening_df, DB_PATH)
+    return screening_df, detail_df, translation_stats
+
+
+def render_quick_triage_dashboard():
+    st.subheader("快篩候選")
+    st.caption("這裡只讀本機 news.db，用本機規則做每日 Top 30，不需要 Google Sheet。")
+
+    news_dates = load_local_news_dates()
+    date_mode, selected_news_date, scope_label = render_date_scope_controls(news_dates, "quick_triage")
+    if date_mode == "全部日期":
+        selected_news_date = ""
+
+    screening_df, detail_df, translation_stats = build_local_quick_triage_tables(selected_news_date)
+    if screening_df.empty and date_mode != "全部日期":
+        st.info(f"目前沒有 {selected_news_date} 發布日期的本機新聞。")
+        return
+
+    if translation_stats.get("errors"):
+        st.warning("本機翻譯尚未完整可用，會先顯示原文。請安裝 Argos Translate 與離線語言模型後重整。")
+    else:
+        st.caption(
+            f"本機翻譯：標題自動翻譯，Top 30/P0/P1 自動翻譯摘要 · "
+            f"模型 {translation_stats.get('backend', 'local')} · "
+            f"本輪翻譯/快取 {translation_stats.get('translated', 0) + translation_stats.get('cached_or_original', 0)} 筆"
+        )
+
+    triage_df = add_editorial_sort_columns(screening_df.copy())
+    suggested_df = triage_df[triage_df["建議精修"].astype(str).str.upper() == "TRUE"].copy()
+    p0_df = triage_df[triage_df["快篩級別"] == "P0 必看"].copy()
+    p1_df = triage_df[triage_df["快篩級別"] == "P1 候選"].copy()
+    skip_df = triage_df[triage_df["快篩級別"] == "Skip"].copy()
+    triage_sort_columns = ["_建議精修排序", "_快篩級別排序", "_快篩分數", "_來源數", "_熱度分數"]
+    for frame in [suggested_df, p0_df, p1_df, skip_df, triage_df]:
+        frame.sort_values(triage_sort_columns, ascending=[True, True, False, False, False], inplace=True)
+
+    metrics = st.columns(5)
+    metrics[0].metric("範圍主題", len(triage_df))
+    metrics[1].metric("Top 30", len(suggested_df))
+    metrics[2].metric("P0 必看", len(p0_df))
+    metrics[3].metric("P1 候選", len(p1_df))
+    metrics[4].metric("Skip", len(skip_df))
+
+    filter_cols = st.columns([1, 2])
+    with filter_cols[0]:
+        quick_level_filter = st.multiselect(
+            "快篩級別",
+            ["P0 必看", "P1 候選", "P2 備用", "Skip"],
+            default=[],
+            key="quick_triage_level_filter",
+        )
+    with filter_cols[1]:
+        keyword = st.text_input("搜尋", placeholder="遊戲、公司、來源、風險、標籤...", key="quick_triage_keyword")
+
+    filtered_triage = filter_editorial_rows(triage_df, keyword)
+    if quick_level_filter:
+        filtered_triage = filtered_triage[filtered_triage["快篩級別"].isin(quick_level_filter)]
+    filtered_triage = filtered_triage.sort_values(triage_sort_columns, ascending=[True, True, False, False, False])
+
+    st.divider()
+    top_tab, p0_tab, p1_tab, skip_tab, all_tab = st.tabs([
+        f"{scope_label} Top 30",
+        "P0 必看",
+        "P1 候選",
+        "降權/Skip",
+        "全部快篩",
+    ])
+    with top_tab:
+        chart_cols = st.columns(3)
+        with chart_cols[0]:
+            render_distribution_chart(triage_df, "快篩級別", "快篩級別分布")
+        with chart_cols[1]:
+            render_distribution_chart(triage_df, "建議精修", "是否進 Top 30")
+        with chart_cols[2]:
+            render_distribution_chart(triage_df, "快篩標籤", "快篩標籤")
+        render_triage_table(f"{scope_label} Top 30 精修候選", filter_editorial_rows(suggested_df, keyword), "目前沒有建議精修題。", limit=30)
+    with p0_tab:
+        render_triage_table("P0 必看", filter_editorial_rows(p0_df, keyword), "目前沒有 P0 必看題。", limit=80)
+    with p1_tab:
+        render_triage_table("P1 候選", filter_editorial_rows(p1_df, keyword), "目前沒有 P1 候選題。", limit=120)
+    with skip_tab:
+        render_triage_table("降權/Skip", filter_editorial_rows(skip_df, keyword), "目前沒有降權題。", limit=160)
+    with all_tab:
+        render_triage_table("全部快篩結果", filtered_triage, "目前沒有符合篩選條件的主題。", limit=220)
+
+    selectable_df = pd.concat(
+        [filter_editorial_rows(suggested_df, keyword).head(30), filtered_triage.head(50)],
+        ignore_index=True,
+    ).drop_duplicates(subset=["topic_id"], keep="first")
+    if selectable_df.empty:
+        return
+    st.divider()
+    options = [
+        f"{row.get('快篩級別') or '未快篩'} | {row.get('代表標題_原文') or row.get('主題標題_繁中')} | {row.get('topic_id')}"
+        for _, row in selectable_df.iterrows()
+    ]
+    selected = st.selectbox("選擇主題查看素材", options, key="quick_triage_topic_select")
+    selected_topic_id = selected.rsplit("|", 1)[-1].strip()
+    selected_row = selectable_df[selectable_df["topic_id"].astype(str) == selected_topic_id].iloc[0]
+    render_topic_detail(selected_row, detail_df)
+
+
 def render_ai_decision_dashboard():
-    st.subheader("編輯決策台")
+    st.subheader("精修決策台")
+    st.caption("這裡讀取最近一次同步到 SQLite 的 Google Sheet 結果；Google Sheet 仍是主控，SQLite 是本機快取/備份。")
 
-    with st.expander("Google Sheet 設定", expanded=not SCREENING_SHEET_CSV_URL):
-        st.caption("可貼一般 Google Sheet 編輯網址；系統會自動轉成 CSV 讀取。若讀取失敗，請把試算表設成知道連結者可檢視，或發布成 CSV。")
-        c1, c2 = st.columns(2)
+    with st.expander("Google Sheet 同步設定", expanded=False):
+        st.caption("日常只需要按同步；換檔或換分頁時再調整這裡。")
+        c1, c2, c3 = st.columns([2, 2, 1])
         with c1:
-            screening_url = st.text_input("篩選主表 Google Sheet URL / CSV URL", value=SCREENING_SHEET_CSV_URL)
+            screening_url = st.text_input("篩選主表 Google Sheet URL / CSV URL", value=SCREENING_SHEET_CSV_URL, key="sync_screening_url")
         with c2:
-            detail_url = st.text_input("素材明細表 Google Sheet URL / CSV URL", value=DETAIL_SHEET_CSV_URL)
-        if not screening_url:
-            st.info("尚未設定篩選主表 URL。設定後會顯示優先級、建議動作與內容形式看板。")
-            st.markdown(
-                "可直接貼 Google Sheets 編輯網址；若試算表未公開，請使用：Google Sheets → 分享 → 知道連結者可檢視，或 檔案 → 分享 → 發布到網路 → CSV。"
-            )
-            return
+            detail_url = st.text_input("素材明細表 Google Sheet URL / CSV URL", value=DETAIL_SHEET_CSV_URL, key="sync_detail_url")
+        with c3:
+            sheet_name = st.text_input("工作表分頁(選填)", value=AI_DECISION_SHEET_NAME, placeholder="例如 2026-05-07", key="sync_sheet_name")
 
-    if st.button("重新整理 Google Sheet 資料", use_container_width=True):
+    sync_cols = st.columns([1.3, 3])
+    sync_requested = sync_cols[0].button("同步 Google Sheet 到本機", use_container_width=True)
+    if sync_requested:
+        run_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
         load_ai_decision_tables.clear()
+        try:
+            fresh_screening_df, fresh_detail_df = load_ai_decision_tables(screening_url, detail_url, sheet_name)
+            save_sheet_cache(fresh_screening_df, fresh_detail_df, sheet_name, screening_url, detail_url)
+            st.success(f"同步完成：篩選主表 {len(fresh_screening_df)} 筆，素材明細 {len(fresh_detail_df)} 筆。")
+        except Exception as exc:
+            record_sheet_sync_run(run_id, "failed", sheet_name=sheet_name, screening_url=screening_url, detail_url=detail_url, error=exc)
+            st.warning(f"同步失敗，將改用最近一次成功快取：{exc}")
 
-    try:
-        screening_df, detail_df = load_ai_decision_tables(screening_url, detail_url)
-    except Exception as exc:
-        st.error(f"讀取 Google Sheet CSV 失敗：{exc}")
+    latest_run, all_screening_df, detail_df = load_latest_sheet_cache()
+    if not latest_run:
+        st.info("目前還沒有本機 Sheet 快取。請先按「同步 Google Sheet 到本機」。")
+        return
+
+    sync_cols[1].caption(
+        f"最近同步：{latest_run.get('synced_at')} · "
+        f"篩選主表 {latest_run.get('screening_rows')} 筆 · "
+        f"素材明細 {latest_run.get('detail_rows')} 筆"
+    )
+
+    news_dates = [(date, int(count)) for date, count in all_screening_df["新聞日期"].value_counts().sort_index(ascending=False).items() if date]
+    date_mode, selected_news_date, scope_label = render_date_scope_controls(news_dates, "refined_decision")
+    if date_mode == "全部日期":
+        screening_df = all_screening_df.copy()
+    else:
+        screening_df = all_screening_df[all_screening_df["新聞日期"].astype(str).map(date_part) == selected_news_date].copy()
+
+    if screening_df.empty and date_mode != "全部日期":
+        st.info(f"目前沒有 {selected_news_date} 發布日期的已同步精修資料。")
         return
 
     analyzed_df = screening_df[screening_df["優先級"].astype(str).str.strip() != ""].copy()
@@ -2363,26 +2973,25 @@ def render_ai_decision_dashboard():
     for frame in [publish_now_df, needs_check_df, schedule_df, reserve_df]:
         frame.sort_values(["_優先級排序", "_來源數", "_熱度分數"], ascending=[True, False, False], inplace=True)
 
-    metrics = st.columns(6)
-    metrics[0].metric("總主題", len(screening_df))
+    metrics = st.columns(5)
+    metrics[0].metric("範圍主題", len(screening_df))
     metrics[1].metric("已精修", len(analyzed_df))
     metrics[2].metric("待精修", len(pending_df))
-    metrics[3].metric("今日可發", len(publish_now_df))
-    metrics[4].metric("先查證", len(needs_check_df))
-    metrics[5].metric("可排程", len(schedule_df))
+    metrics[3].metric("可發", len(publish_now_df))
+    metrics[4].metric("需查證", len(needs_check_df))
 
     if not pending_df.empty:
-        st.warning("目前只有已精修列會進入發文決策；待精修候選池只是原始素材排序，不當成正式分析。")
+        st.info("這裡只看精修結果；未填優先級的題目會留在待精修清單。")
 
     control_cols = st.columns([1, 1, 1, 2])
     with control_cols[0]:
-        priority_filter = st.multiselect("優先級", ["S", "A", "B", "Skip"], default=["S", "A", "B"])
+        priority_filter = st.multiselect("優先級", ["S", "A", "B", "Skip"], default=["S", "A", "B"], key="refined_priority_filter")
     with control_cols[1]:
-        action_filter = st.multiselect("建議動作", sorted([x for x in analyzed_df["建議動作"].unique() if x]), default=[])
+        action_filter = st.multiselect("建議動作", sorted([x for x in analyzed_df["建議動作"].unique() if x]), default=[], key="refined_action_filter")
     with control_cols[2]:
-        format_filter = st.multiselect("內容形式", sorted([x for x in analyzed_df["內容形式"].unique() if x]), default=[])
+        format_filter = st.multiselect("內容形式", sorted([x for x in analyzed_df["內容形式"].unique() if x]), default=[], key="refined_format_filter")
     with control_cols[3]:
-        keyword = st.text_input("搜尋", placeholder="遊戲、公司、來源、切角、風險...")
+        keyword = st.text_input("搜尋", placeholder="遊戲、公司、來源、切角、風險...", key="refined_keyword")
 
     filtered_analyzed = filter_editorial_rows(analyzed_df, keyword)
     if priority_filter:
@@ -2397,44 +3006,44 @@ def render_ai_decision_dashboard():
     )
 
     st.divider()
-    overview_tab, decision_tab, pending_tab, risk_tab, all_tab = st.tabs([
-        "總覽",
-        "今日決策",
-        "待精修池",
-        "查證風險",
+    decision_tab, risk_tab, pending_tab, all_tab = st.tabs([
+        f"{scope_label} 發文決策",
+        "風險/待查證",
+        "待精修",
         "全部已精修",
     ])
 
-    with overview_tab:
+    with decision_tab:
         chart_cols = st.columns(3)
         with chart_cols[0]:
-            render_distribution_chart(analyzed_df, "優先級", "已精修優先級")
+            render_distribution_chart(analyzed_df, "優先級", "優先級分布")
         with chart_cols[1]:
-            render_distribution_chart(analyzed_df, "建議動作", "建議動作")
+            render_distribution_chart(analyzed_df, "建議動作", "建議動作分布")
         with chart_cols[2]:
-            render_distribution_chart(analyzed_df, "內容形式", "內容形式")
-
-    with decision_tab:
+            render_distribution_chart(analyzed_df, "內容形式", "內容形式分布")
         lane_cols = st.columns(2)
         with lane_cols[0]:
-            render_topic_table("今日必發", filter_editorial_rows(publish_now_df, keyword), "目前沒有 S 級發文題。")
-            render_topic_table("可排程", filter_editorial_rows(schedule_df, keyword), "目前沒有 A 級可排程題。")
+            render_refined_topic_table("可立即發", filter_editorial_rows(publish_now_df, keyword), "目前沒有 S 級發文題。")
+            render_refined_topic_table("可排程", filter_editorial_rows(schedule_df, keyword), "目前沒有 A 級可排程題。")
         with lane_cols[1]:
-            render_topic_table("先查證再發", filter_editorial_rows(needs_check_df, keyword), "目前沒有 S/A 級查證題。")
-            render_topic_table("備用/週報", filter_editorial_rows(reserve_df, keyword), "目前沒有備用題。")
-
-    with pending_tab:
-        render_pending_table(pending_df, keyword)
+            render_refined_topic_table("先查證再發", filter_editorial_rows(needs_check_df, keyword), "目前沒有 S/A 級查證題。")
+            render_refined_topic_table("備用/週報", filter_editorial_rows(reserve_df, keyword), "目前沒有備用題。")
 
     with risk_tab:
         risk_df = analyzed_df[analyzed_df["風險/待查證"].astype(str).str.strip() != ""].copy()
         risk_df = filter_editorial_rows(risk_df, keyword)
-        render_topic_table("風險/待查證清單", risk_df, "目前沒有已標記風險的已精修主題。", limit=120)
+        render_refined_topic_table("風險/待查證清單", risk_df, "目前沒有已標記風險的已精修主題。", limit=120)
+
+    with pending_tab:
+        render_refined_topic_table("待精修清單", filter_editorial_rows(pending_df, keyword), "目前沒有待精修主題。", limit=160)
 
     with all_tab:
-        render_topic_table("全部已精修主題", filtered_analyzed, "目前沒有符合篩選條件的已精修主題。", limit=180)
+        render_refined_topic_table("全部已精修主題", filtered_analyzed, "目前沒有符合篩選條件的已精修主題。", limit=180)
 
-    selectable_df = pd.concat([filtered_analyzed, prepare_pending_rows(pending_df, keyword).head(80)], ignore_index=True)
+    selectable_df = pd.concat(
+        [filtered_analyzed, filter_editorial_rows(pending_df, keyword).head(50)],
+        ignore_index=True,
+    ).drop_duplicates(subset=["topic_id"], keep="first")
     if selectable_df.empty:
         return
 
@@ -2443,7 +3052,7 @@ def render_ai_decision_dashboard():
         f"{row.get('優先級') or '待精修'} | {row.get('主題標題_繁中') or row.get('代表標題_原文')} | {row.get('topic_id')}"
         for _, row in selectable_df.iterrows()
     ]
-    selected = st.selectbox("選擇主題查看素材", options)
+    selected = st.selectbox("選擇主題查看素材", options, key="refined_topic_select")
     selected_topic_id = selected.rsplit("|", 1)[-1].strip()
     selected_row = selectable_df[selectable_df["topic_id"].astype(str) == selected_topic_id].iloc[0]
     render_topic_detail(selected_row, detail_df)
@@ -2454,20 +3063,22 @@ ensure_social_table()
 ensure_review_table()
 ensure_youtube_table()
 ensure_topics_ready()
+ensure_sheet_cache_tables()
 stats = get_stats()
 
 st.title("🎮 遊戲新聞後台")
 st.caption(
-    f"資料庫共 {stats['total']} 則 · 今日新增 {stats['today']} 則 · "
+    f"資料庫共 {stats['total']} 則 · 今日發布 {stats['today']} 則 · "
     f"熱門主題 {stats['hot']} 個 · 社群貼文 {stats['social']} 則 · "
     f"遊戲評測 {stats['reviews']} 則 · YouTube 影片 {stats['youtube']} 支 · "
     f"已挑選 {stats['picked']} 則 · 未處理 {stats['unmarked']} 則"
 )
 
-crawl_tab, dashboard_tab, ai_dashboard_tab, reviews_tab, youtube_tab = st.tabs([
+crawl_tab, dashboard_tab, quick_triage_tab, ai_dashboard_tab, reviews_tab, youtube_tab = st.tabs([
     "🕷️ 爬蟲",
     "📊 Dashboard",
-    "🧠 編輯決策台",
+    "⚡ 快篩候選",
+    "🧠 精修決策台",
     "📝 遊戲評測",
     "▶️ YouTube",
 ])
@@ -2477,6 +3088,9 @@ with crawl_tab:
 
 with dashboard_tab:
     render_dashboard_panel()
+
+with quick_triage_tab:
+    render_quick_triage_dashboard()
 
 with ai_dashboard_tab:
     render_ai_decision_dashboard()

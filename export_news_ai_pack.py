@@ -15,6 +15,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from news_triage import append_triage_columns
+
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "data" / "news.db"
@@ -37,6 +39,11 @@ def status_label(row):
     return "待審"
 
 
+def date_part(value):
+    match = re.search(r"\d{4}-\d{2}-\d{2}", str(value or ""))
+    return match.group(0) if match else ""
+
+
 def load_topic_rows(conn, days):
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
     return conn.execute(
@@ -44,7 +51,7 @@ def load_topic_rows(conn, days):
         SELECT *
         FROM news n
         WHERE COALESCE(n.canonical_id, n.id) = n.id
-          AND date(n.crawled_at) >= ?
+          AND date(COALESCE(n.published, n.crawled_at)) >= ?
         ORDER BY COALESCE(n.hotness_score, 1) DESC,
                  datetime(COALESCE(n.published, n.crawled_at)) DESC
         """,
@@ -84,6 +91,7 @@ def build_tables(days):
         "來源",
         "語言",
         "發布時間",
+        "新聞日期",
         "代表標題_原文",
         "代表摘要_原文",
         "全部原始摘要",
@@ -98,6 +106,7 @@ def build_tables(days):
         "來源",
         "語言",
         "發布時間",
+        "新聞日期",
         "爬取時間",
         "標題_原文",
         "摘要_原文",
@@ -129,6 +138,7 @@ def build_tables(days):
         )
         topic_status = status_label(row)
         topic_note = clean(row["note"])
+        topic_time = clean(row["published"] or row["crawled_at"])
 
         screening_rows.append(
             [
@@ -145,7 +155,8 @@ def build_tables(days):
                 len(sources),
                 ", ".join(sources),
                 ", ".join(langs),
-                clean(row["published"] or row["crawled_at"]),
+                topic_time,
+                date_part(topic_time),
                 clean(row["title"]),
                 clean(row["summary"]),
                 all_summaries,
@@ -164,6 +175,7 @@ def build_tables(days):
                     clean(article["source"]),
                     clean(article["lang"]),
                     clean(article["published"]),
+                    date_part(article["published"] or article["crawled_at"]),
                     clean(article["crawled_at"]),
                     clean(article["title"]),
                     clean(article["summary"]),
@@ -176,6 +188,7 @@ def build_tables(days):
             )
 
     conn.close()
+    screening_headers, screening_rows = append_triage_columns(screening_headers, screening_rows)
     return screening_headers, screening_rows, detail_headers, detail_rows
 
 

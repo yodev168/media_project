@@ -1,0 +1,31 @@
+{
+  "foreign_languages": [
+    "en",
+    "ja",
+    "ko"
+  ],
+  "language_weights": {
+    "en": 8,
+    "ja": 8,
+    "ko": 5,
+    "zh-tw": 4,
+    "zh": 3,
+    "zh-cn": 2
+  },
+  "score_weights": {
+    "big_ip": 18,
+    "major_issue": 18,
+    "official_info": 10,
+    "taiwan_relevance": 12,
+    "taiwan_single_source_exception": 8,
+    "numeric_topic": 8,
+    "single_source_penalty": -8,
+    "foreign_important_single_source_penalty": -4,
+    "foreign_multi_source_bonus": 6,
+    "foreign_plus_zh_bonus": 8,
+    "guide_penalty": -35,
+    "deal_penalty": -32,
+    "hardware_penalty": -22,
+    "low_value_event_penalty": -22
+  }
+}
